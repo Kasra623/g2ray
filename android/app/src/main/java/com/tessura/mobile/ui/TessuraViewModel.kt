@@ -105,7 +105,7 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure { err ->
                 _uiState.update { it.copy(statusBanner = "PC transfer waiting: ${err.message}") }
             }
-            val stillBusy = engine.snapshotTasks().any { it.status == DownloadStatus.DOWNLOADING }
+            val stillBusy = store.loadAllTasks().any { it.status == DownloadStatus.DOWNLOADING }
             if (!stillBusy) {
                 OvernightKeepAliveService.stop(app)
             }
