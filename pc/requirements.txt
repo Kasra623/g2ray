@@ -1,0 +1,4 @@
+# Tessura PC — Zero mandatory external dependencies required to run (uses Python 3.10+ stdlib).
+# Optional enhancements when packaging Windows .exe later:
+qrcode>=7.4.2
+pyinstaller>=6.6.0

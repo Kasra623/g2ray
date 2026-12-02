@@ -1,0 +1,137 @@
+name: Build Tessura Windows (.exe) & Android (.apk)
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    name: Build Windows PC Companion (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Bundle ADB (Android Platform Tools) & 7-Zip CLI into tools/
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pc/tools | Out-Null
+
+          # Bundle 7z.exe + 7z.dll from preinstalled 7-Zip on windows-latest so .rar/.7z/.zip work out-of-the-box!
+          if (Test-Path "C:\Program Files\7-Zip\7z.exe") {
+            Copy-Item "C:\Program Files\7-Zip\7z.exe" -Destination "pc/tools/7z.exe" -Force
+            if (Test-Path "C:\Program Files\7-Zip\7z.dll") {
+              Copy-Item "C:\Program Files\7-Zip\7z.dll" -Destination "pc/tools/7z.dll" -Force
+            }
+          }
+
+          # Bundle adb.exe + AdbWinApi.dll + AdbWinUsbApi.dll if Android SDK platform-tools is present on runner
+          $adbDir = "$env:ANDROID_HOME\platform-tools"
+          if (Test-Path "$adbDir\adb.exe") {
+            Copy-Item "$adbDir\adb.exe" -Destination "pc/tools/adb.exe" -Force
+            Copy-Item "$adbDir\AdbWin*.dll" -Destination "pc/tools/" -Force
+          }
+
+      - name: Install PC build dependencies
+        working-directory: pc
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run PC Companion unit & end-to-end tests
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$PWD\pc"
+          python -m unittest discover -s pc/tests -v
+
+      - name: Build TessuraPC.exe with PyInstaller
+        working-directory: pc
+        run: |
+          pyinstaller --noconfirm --clean tessura_pc.spec
+
+      - name: Upload TessuraPC.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TessuraPC-Windows-x64
+          path: pc/dist/TessuraPC.exe
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build Android App (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run Android unit tests & assemble Debug + Release APKs
+        working-directory: android
+        run: |
+          gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
+
+      - name: Prepare named APK files
+        run: |
+          mkdir -p apk-out
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-out/Tessura-debug.apk
+          cp android/app/build/outputs/apk/release/app-release.apk apk-out/Tessura-release.apk
+
+      - name: Upload Tessura Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tessura-Android-APK
+          path: apk-out/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (on tag or manual dispatch)
+    needs: [build-windows-exe, build-android-apk]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish Release with TessuraPC.exe & Tessura.apk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v1.0.0-build.${GITHUB_RUN_NUMBER}"
+          fi
+          gh release create "$TAG" \
+            release-assets/TessuraPC-Windows-x64/TessuraPC.exe \
+            release-assets/Tessura-Android-APK/Tessura-release.apk \
+            release-assets/Tessura-Android-APK/Tessura-debug.apk \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Tessura $TAG (Windows .exe + Android .apk)" \
+            --notes "Automated build of **TessuraPC.exe** (Windows x64 with bundled 7-Zip & ADB support) and **Tessura-release.apk** / **Tessura-debug.apk** (Android)."
