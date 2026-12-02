@@ -262,8 +262,52 @@ class ArchiveExtractor:
                 on_log=on_log,
             )
 
-        # Next prefer 7-Zip for all multi-part formats (.rar, .zip, .7z, .001, .z01)
+        # Distinguish linked multi-volume ZIPs (`.zip.001` or `.z01`..`.zip`) from independent `.zip` files
+        # (`robloxpart01.zip`, `robloxpart02.zip` where each file is its own standalone `.zip` archive!).
+        is_linked_split_zip = fmt == "zip" and any(
+            re.search(r"(?:\.zip\.\d{2,5}|\.z\d{2,4})$", fn, re.IGNORECASE) is not None
+            for fn in part_filenames
+        )
+        is_multiple_standalone_zips = fmt == "zip" and len(part_filenames) > 1 and not is_linked_split_zip
+
+        # Next prefer 7-Zip for linked multi-part formats (.rar, .7z, .001, .z01) and single archives,
+        # OR iterate per-file with 7-Zip when extracting multiple standalone `.zip` part files!
         if "7z" in tools:
+            if is_multiple_standalone_zips:
+                ordered_names = groups[0].ordered_filenames if groups else list(part_filenames)
+                corrupt_zips: List[str] = []
+                details: List[str] = []
+                raw_chunks: List[str] = []
+                for name in ordered_names:
+                    sub = self._run_7zip(
+                        seven_zip_bin=tools["7z"],
+                        first_vol=staging_dir / name,
+                        output_dir=output_dir,
+                        part_filenames=[name],
+                        password=password,
+                        on_log=on_log,
+                    )
+                    raw_chunks.append(sub.raw_output)
+                    if not sub.success:
+                        if sub.status in ("PASSWORD_REQUIRED", "WRONG_PASSWORD"):
+                            return sub
+                        corrupt_zips.append(name)
+                        details.append(f"{name}: {sub.error_detail}")
+                if corrupt_zips:
+                    return ExtractionOutcome(
+                        success=False,
+                        status="CORRUPT_PARTS",
+                        corrupt_parts=corrupt_zips,
+                        error_detail="; ".join(details),
+                        raw_output="\n".join(raw_chunks),
+                    )
+                return ExtractionOutcome(
+                    success=True,
+                    status="EXTRACTED",
+                    extracted_dir=output_dir,
+                    raw_output="\n".join(raw_chunks),
+                )
+
             return self._run_7zip(
                 seven_zip_bin=tools["7z"],
                 first_vol=first_vol,
@@ -356,7 +400,7 @@ class ArchiveExtractor:
         password: Optional[str],
         on_log: Optional[Callable[[str], None]],
     ) -> ExtractionOutcome:
-        pw_arg = f"-p{password}" if password is not None else "-p"
+        pw_arg = f"-p{password}" if password else "-p-"
         cmd = [
             seven_zip_bin,
             "x",
@@ -385,6 +429,8 @@ class ArchiveExtractor:
             )
 
         corrupt = parse_corrupt_volumes_from_output(combined, part_filenames)
+        if not corrupt and len(part_filenames) == 1 and code == 2:
+            corrupt = [os.path.basename(part_filenames[0])]
         if corrupt:
             return ExtractionOutcome(
                 success=False,
