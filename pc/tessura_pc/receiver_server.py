@@ -289,6 +289,11 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
         expected = self.state.pairing_token
         if not expected:
             return True
+        # Loopback connections (`127.0.0.1` / `::1`) arrive via local USB `adb reverse` tunnel
+        # (already hardware-authorized via Android USB Debugging) or local PC speed probe.
+        client_ip = self.client_address[0]
+        if client_ip in ("127.0.0.1", "::1") and not self.headers.get("X-Tessura-Token"):
+            return True
         provided = self.headers.get("X-Tessura-Token", "")
         if provided != expected:
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_pairing_token"})

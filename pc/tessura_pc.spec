@@ -1,13 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller specification for building TessuraPC.exe on Windows when ready.
-# (Not built yet per project instructions.)
+# PyInstaller specification for building standalone TessuraPC.exe on Windows.
 
 from pathlib import Path
 
 project_dir = Path(SPECPATH)
 tools_dir = project_dir / "tools"
 datas = []
-if tools_dir.exists():
+if tools_dir.exists() and any(tools_dir.iterdir()):
     datas.append((str(tools_dir), "tools"))
 
 a = Analysis(
@@ -15,7 +14,20 @@ a = Analysis(
     pathex=[str(project_dir)],
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=[
+        "tessura_pc",
+        "tessura_pc.archive_parts",
+        "tessura_pc.extractor",
+        "tessura_pc.gui",
+        "tessura_pc.main",
+        "tessura_pc.network_qr",
+        "tessura_pc.receiver_server",
+        "tessura_pc.usb_bridge",
+        "tkinter",
+        "tkinter.ttk",
+        "tkinter.filedialog",
+        "tkinter.messagebox",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

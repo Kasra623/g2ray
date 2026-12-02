@@ -1,4 +1,8 @@
-"""Entry point for Tessura PC Companion (GUI or headless receiver CLI)."""
+"""Entry point for Tessura PC Companion (GUI or headless receiver CLI).
+
+Supports both direct Python package execution (`python -m tessura_pc.main`) and
+standalone PyInstaller frozen execution (`TessuraPC.exe`).
+"""
 
 from __future__ import annotations
 
@@ -8,8 +12,29 @@ import sys
 import time
 from pathlib import Path
 
-from .network_qr import build_pairing_info
-from .receiver_server import ReceiverServer, ReceiverState
+if __package__ in (None, ""):
+    # Frozen PyInstaller top-level script or direct script execution
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tessura_pc.network_qr import build_pairing_info
+    from tessura_pc.receiver_server import ReceiverServer, ReceiverState
+else:
+    from .network_qr import build_pairing_info
+    from .receiver_server import ReceiverServer, ReceiverState
+
+
+def resolve_tools_dir() -> Path:
+    """Resolve bundled or adjacent `tools/` directory (for `adb.exe`, `7z.exe`, `UnRAR.exe`)."""
+    if getattr(sys, "frozen", False):
+        exe_dir_tools = Path(sys.executable).resolve().parent / "tools"
+        if exe_dir_tools.is_dir():
+            return exe_dir_tools
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "tools"
+            if bundled.is_dir():
+                return bundled
+        return exe_dir_tools
+    return Path(__file__).resolve().parent.parent / "tools"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.headless:
         pairing = build_pairing_info(port=args.port)
-        tools_dir = Path(__file__).resolve().parent.parent / "tools"
+        tools_dir = resolve_tools_dir()
         state = ReceiverState(
             staging_root=args.staging_dir,
             extract_root=args.extract_dir,
@@ -52,7 +77,10 @@ def main(argv: list[str] | None = None) -> int:
             server.stop()
         return 0
 
-    from .gui import TessuraPcApp
+    if __package__ in (None, ""):
+        from tessura_pc.gui import TessuraPcApp
+    else:
+        from .gui import TessuraPcApp
 
     app = TessuraPcApp(
         staging_root=args.staging_dir,

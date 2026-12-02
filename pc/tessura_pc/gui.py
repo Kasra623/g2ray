@@ -285,7 +285,8 @@ class TessuraPcApp:
         default_base = Path.home() / "Downloads" / "Tessura"
         self.staging_root = staging_root or (default_base / "Staging")
         self.extract_root = extract_root or (default_base / "Extracted")
-        self.tools_dir = Path(__file__).resolve().parent.parent / "tools"
+        from .main import resolve_tools_dir
+        self.tools_dir = resolve_tools_dir()
         self.port = port
 
         self.events: "queue.Queue[tuple[str, Dict[str, Any]]]" = queue.Queue()
