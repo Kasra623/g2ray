@@ -1,0 +1,37 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / Packaging outputs (do not commit built binaries)
+build/
+dist/
+*.spec.bak
+*.exe
+*.apk
+*.aab
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Runtime state & temp downloads
+*.db
+*.db-journal
+*.db-wal
+pc/received/
+pc/extracted/
+pc/tools/
