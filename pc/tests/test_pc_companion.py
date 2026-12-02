@@ -261,6 +261,55 @@ class ReceiverEndToEndFlowTest(unittest.TestCase):
         self.assertEqual(data["bytes_received"], len(probe))
         self.assertGreater(data["megabytes_per_sec"], 0)
 
+    def test_stop_remove_and_delete_controls_on_pc(self) -> None:
+        p1 = _make_zip_bytes("a.txt", b"aaa")
+        p2 = _make_zip_bytes("b.txt", b"bbb")
+        manifest = {
+            "batch_id": "ctrl-batch",
+            "group_name": "roblox",
+            "transfer_action": "COPY",
+            "auto_extract": False,
+            "parts": [
+                {"part_name": "robloxpart01.zip", "part_index": 1, "size_bytes": len(p1)},
+                {"part_name": "robloxpart02.zip", "part_index": 2, "size_bytes": len(p2)},
+            ],
+        }
+        st, _, _ = self._req(
+            "POST",
+            "/api/v1/batches",
+            body=json.dumps(manifest).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 201)
+        self._req(
+            "PUT",
+            "/api/v1/batches/ctrl-batch/parts/robloxpart01.zip",
+            body=p1,
+            headers={"Content-Length": str(len(p1)), "X-Offset": "0"},
+        )
+        self._req(
+            "PUT",
+            "/api/v1/batches/ctrl-batch/parts/robloxpart02.zip",
+            body=p2,
+            headers={"Content-Length": str(len(p2)), "X-Offset": "0"},
+        )
+        f1 = self.staging / "roblox" / "robloxpart01.zip"
+        f2 = self.staging / "roblox" / "robloxpart02.zip"
+        self.assertTrue(f1.is_file())
+        self.assertTrue(f2.is_file())
+
+        # Stop
+        self.assertTrue(self.state.stop_active_batch("ctrl-batch"))
+
+        # Remove from list ONLY (keeps file f1 on disk!)
+        self.assertTrue(self.state.remove_or_delete_part("ctrl-batch", "robloxpart01.zip", delete_file_on_disk=False))
+        self.assertTrue(f1.is_file())
+
+        # Delete from list AND disk (deletes f2 from disk!)
+        self.assertTrue(self.state.remove_or_delete_part("ctrl-batch", "robloxpart02.zip", delete_file_on_disk=True))
+        self.assertFalse(f2.exists())
+        self.assertNotIn("ctrl-batch", self.state.batches)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,6 +204,82 @@ class ReceiverState:
         )
         return True
 
+    def stop_active_batch(self, batch_id: Optional[str] = None) -> bool:
+        """Stop active extraction or incoming receive state for a batch."""
+        stopped_proc = self.extractor.cancel_active_extraction()
+        with self.lock:
+            targets = [self.batches[batch_id]] if (batch_id and batch_id in self.batches) else list(self.batches.values())
+        for b in targets:
+            with b.lock:
+                if b.status in ("RECEIVING", "READY_TO_EXTRACT", "EXTRACTING"):
+                    b.status = "STOPPED"
+                    b.error_detail = "Stopped by user on PC."
+                    for p in b.parts.values():
+                        if p.status == "RECEIVING":
+                            p.status = "STOPPED"
+        self.emit("batch_stopped", {"batch_id": batch_id, "stopped_extractor": stopped_proc})
+        return True
+
+    def remove_or_delete_part(
+        self,
+        batch_id: str,
+        part_name: str,
+        delete_file_on_disk: bool,
+    ) -> bool:
+        """Remove a part entry from the PC table, optionally deleting its staged file on PC disk."""
+        safe_name = os.path.basename(part_name)
+        with self.lock:
+            batch = self.batches.get(batch_id)
+            if not batch:
+                return False
+            with batch.lock:
+                rec = batch.parts.pop(safe_name, None)
+                if rec is None:
+                    return False
+                if safe_name in batch.corrupt_parts:
+                    batch.corrupt_parts.remove(safe_name)
+                target = batch.staging_dir / safe_name
+                if delete_file_on_disk and target.exists():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+                empty_now = len(batch.parts) == 0
+            if empty_now:
+                self.batches.pop(batch_id, None)
+                if delete_file_on_disk and batch.staging_dir.exists():
+                    try:
+                        batch.staging_dir.rmdir()
+                    except OSError:
+                        pass
+        self.emit("part_removed", {"batch_id": batch_id, "part_name": safe_name, "deleted_file": delete_file_on_disk})
+        return True
+
+    def clear_all_batches(self, delete_files_on_disk: bool) -> int:
+        self.extractor.cancel_active_extraction()
+        with self.lock:
+            all_batches = list(self.batches.values())
+            self.batches.clear()
+        count = 0
+        for b in all_batches:
+            with b.lock:
+                for pname in list(b.parts.keys()):
+                    count += 1
+                    if delete_files_on_disk:
+                        fp = b.staging_dir / pname
+                        if fp.exists():
+                            try:
+                                fp.unlink()
+                            except OSError:
+                                pass
+                if delete_files_on_disk and b.staging_dir.exists():
+                    try:
+                        b.staging_dir.rmdir()
+                    except OSError:
+                        pass
+        self.emit("batches_cleared", {"count": count, "deleted_files": delete_files_on_disk})
+        return count
+
     def run_extraction(
         self,
         batch_id: str,

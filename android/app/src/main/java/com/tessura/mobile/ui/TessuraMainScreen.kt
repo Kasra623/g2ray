@@ -185,6 +185,10 @@ fun TessuraMainScreen(
                 state = state,
                 onToggleSelect = viewModel::togglePartSelection,
                 onPauseOrResume = viewModel::pauseOrResume,
+                onStopTask = viewModel::stopTask,
+                onStopAll = viewModel::stopAllDownloadsAndTransfers,
+                onRemoveOrDeleteTask = viewModel::removeOrDeleteTask,
+                onRemoveOrDeleteSelected = viewModel::removeOrDeleteSelected,
                 onRefreshLink = { refreshLinkTask = it },
                 onSendSelectedNow = viewModel::sendSelectedPartsNow
             )
@@ -244,29 +248,75 @@ private fun DownloadsAndPartsTab(
     state: TessuraMobileUiState,
     onToggleSelect: (String) -> Unit,
     onPauseOrResume: (DownloadTask) -> Unit,
+    onStopTask: (String) -> Unit,
+    onStopAll: () -> Unit,
+    onRemoveOrDeleteTask: (taskId: String, deleteFile: Boolean) -> Unit,
+    onRemoveOrDeleteSelected: (deleteFiles: Boolean) -> Unit,
     onRefreshLink: (DownloadTask) -> Unit,
     onSendSelectedNow: () -> Unit
 ) {
+    var confirmDeleteTask by remember { mutableStateOf<DownloadTask?>(null) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize()) {
         if (state.tasks.isNotEmpty()) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "${state.selectedTaskIds.size} part(s) selected for PC (${
-                        if (state.transferAction == TransferAction.CUT_TO_PC) "Cut + Extract" else "Copy + Extract"
-                    })",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-                FlatPrimaryButton(
-                    text = "Send Selected to PC",
-                    onClick = onSendSelectedNow
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${state.selectedTaskIds.size} selected (${
+                            if (state.transferAction == TransferAction.CUT_TO_PC) "Cut + Extract" else "Copy + Extract"
+                        })",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    FlatPrimaryButton(
+                        text = "Send Selected to PC",
+                        onClick = onSendSelectedNow
+                    )
+                }
+
+                // Batch Action Bar: Stop All / Remove Selected / Delete Selected (+ files)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onStopAll,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, ZincBorder),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                    ) {
+                        Text("Stop All")
+                    }
+                    OutlinedButton(
+                        onClick = { onRemoveOrDeleteSelected(false) },
+                        enabled = state.selectedTaskIds.isNotEmpty(),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, ZincBorder),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                    ) {
+                        Text("Remove")
+                    }
+                    OutlinedButton(
+                        onClick = { confirmBatchDelete = true },
+                        enabled = state.selectedTaskIds.isNotEmpty(),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, FlatRed),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                    ) {
+                        Text("Delete Files")
+                    }
+                }
             }
         }
 
@@ -318,24 +368,23 @@ private fun DownloadsAndPartsTab(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
 
+                    Text(
+                        text = "${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)} • ${task.status.name}" +
+                            if (task.speedBytesPerSec > 0) " • ${formatBytes(task.speedBytesPerSec)}/s" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Per-item controls: Pause/Resume, Stop, Update Link, Remove / Delete
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)} • ${task.status.name}" +
-                                if (task.speedBytesPerSec > 0) " • ${formatBytes(task.speedBytesPerSec)}/s" else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary
-                        )
-
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            // Fast Link Refresh button — resumes exact same file when download URL changed/expired!
-                            TextButton(onClick = { onRefreshLink(task) }) {
-                                Text("Update Link")
-                            }
                             if (task.status != DownloadStatus.COMPLETED) {
                                 OutlinedButton(
                                     onClick = { onPauseOrResume(task) },
@@ -345,7 +394,27 @@ private fun DownloadsAndPartsTab(
                                 ) {
                                     Text(if (task.status == DownloadStatus.DOWNLOADING) "Pause" else "Resume")
                                 }
+                                if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.PROBING) {
+                                    OutlinedButton(
+                                        onClick = { onStopTask(task.taskId) },
+                                        shape = RoundedCornerShape(6.dp),
+                                        border = BorderStroke(1.dp, ZincBorder),
+                                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                                    ) {
+                                        Text("Stop")
+                                    }
+                                }
                             }
+                            TextButton(onClick = { onRefreshLink(task) }) {
+                                Text("Update Link")
+                            }
+                        }
+
+                        TextButton(
+                            onClick = { confirmDeleteTask = task },
+                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFFCA5A5))
+                        ) {
+                            Text("Remove / Delete")
                         }
                     }
 
@@ -356,6 +425,94 @@ private fun DownloadsAndPartsTab(
                             color = Color(0xFFFCA5A5),
                             modifier = Modifier.padding(top = 4.dp)
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    confirmDeleteTask?.let { target ->
+        RemoveOrDeleteDialog(
+            title = target.fileName,
+            onDismiss = { confirmDeleteTask = null },
+            onRemoveFromListOnly = {
+                onRemoveOrDeleteTask(target.taskId, false)
+                confirmDeleteTask = null
+            },
+            onDeleteWithFile = {
+                onRemoveOrDeleteTask(target.taskId, true)
+                confirmDeleteTask = null
+            }
+        )
+    }
+
+    if (confirmBatchDelete) {
+        RemoveOrDeleteDialog(
+            title = "${state.selectedTaskIds.size} selected item(s)",
+            onDismiss = { confirmBatchDelete = false },
+            onRemoveFromListOnly = {
+                onRemoveOrDeleteSelected(false)
+                confirmBatchDelete = false
+            },
+            onDeleteWithFile = {
+                onRemoveOrDeleteSelected(true)
+                confirmBatchDelete = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun RemoveOrDeleteDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    onRemoveFromListOnly: () -> Unit,
+    onDeleteWithFile: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = ZincSurface,
+            border = BorderStroke(1.dp, ZincBorder),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Remove or Delete?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Choose how to remove '$title':\n• Remove from List: keeps downloaded file on phone.\n• Delete File too: permanently deletes file from phone storage.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    OutlinedButton(
+                        onClick = onRemoveFromListOnly,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, ZincBorder),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                    ) {
+                        Text("Remove Only")
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Button(
+                        onClick = onDeleteWithFile,
+                        shape = RoundedCornerShape(6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = FlatRed, contentColor = Color.White),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp)
+                    ) {
+                        Text("Delete File")
                     }
                 }
             }

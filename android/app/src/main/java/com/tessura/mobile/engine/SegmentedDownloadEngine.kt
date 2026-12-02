@@ -182,6 +182,64 @@ class SegmentedDownloadEngine(
         }
     }
 
+    /**
+     * Immediately stops an active/queued download (cancels all parallel HTTP worker streams)
+     * while preserving downloaded bytes on disk in case the user later chooses to resume or delete.
+     */
+    fun stop(taskId: String) {
+        activeJobs.remove(taskId)?.cancel()
+        val task = synchronized(tasks) { tasks[taskId] } ?: return
+        if (task.status != DownloadStatus.COMPLETED) {
+            task.status = DownloadStatus.STOPPED
+            task.speedBytesPerSec = 0L
+            task.errorMessage = null
+            store.upsertTask(task)
+            publish()
+        }
+    }
+
+    fun stopAll() {
+        val ids = synchronized(tasks) { tasks.keys.toList() }
+        for (id in ids) {
+            activeJobs.remove(id)?.cancel()
+            synchronized(tasks) { tasks[id] }?.let { t ->
+                if (t.status != DownloadStatus.COMPLETED) {
+                    t.status = DownloadStatus.STOPPED
+                    t.speedBytesPerSec = 0L
+                    store.upsertTask(t)
+                }
+            }
+        }
+        publish()
+    }
+
+    /**
+     * Removes a task from the Tessura download list.
+     * @param deleteLocalFile `true` = Delete (removes from list AND deletes partial/completed file from phone storage);
+     *                        `false` = Remove (removes from list only, keeping the file on phone storage).
+     */
+    fun removeOrDeleteTask(taskId: String, deleteLocalFile: Boolean) {
+        activeJobs.remove(taskId)?.cancel()
+        val removed = synchronized(tasks) { tasks.remove(taskId) }
+        store.deleteTask(taskId)
+        if (deleteLocalFile && removed != null && removed.targetFile.exists()) {
+            runCatching { removed.targetFile.delete() }
+        }
+        publish()
+    }
+
+    fun removeOrDeleteTasks(taskIds: Collection<String>, deleteLocalFile: Boolean) {
+        for (id in taskIds.toList()) {
+            activeJobs.remove(id)?.cancel()
+            val removed = synchronized(tasks) { tasks.remove(id) }
+            store.deleteTask(id)
+            if (deleteLocalFile && removed != null && removed.targetFile.exists()) {
+                runCatching { removed.targetFile.delete() }
+            }
+        }
+        publish()
+    }
+
     fun updatePcRuleForTasks(taskIds: Collection<String>, rule: PcPostDownloadRule) {
         synchronized(tasks) {
             for (id in taskIds) {

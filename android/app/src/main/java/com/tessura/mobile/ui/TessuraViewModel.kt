@@ -18,6 +18,7 @@ import com.tessura.mobile.transfer.BatchSyncOutcome
 import com.tessura.mobile.transfer.EstimatedSpeedMeasurement
 import com.tessura.mobile.transfer.PcPairingConfig
 import com.tessura.mobile.transfer.PcTransferClient
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,6 +40,7 @@ data class TessuraMobileUiState(
     val transferAction: TransferAction = TransferAction.CUT_TO_PC,
     val autoExtractOnPc: Boolean = true,
     val archivePassword: String = "",
+    val pcTransferActive: Boolean = false,
     val activeBatchOutcome: BatchSyncOutcome? = null,
     val statusBanner: String = "Ready"
 )
@@ -46,6 +48,7 @@ data class TessuraMobileUiState(
 class TessuraViewModel(app: Application) : AndroidViewModel(app) {
     private val store = DownloadStateStore(app)
     private val pcClient = PcTransferClient()
+    private var activePcTransferJob: Job? = null
     private val downloadDir = File(
         app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: app.filesDir,
         "TessuraParts"
@@ -67,14 +70,18 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (anyDownloading) {
                 OvernightKeepAliveService.start(app, "Downloading archive in background…")
+            } else if (!_uiState.value.pcTransferActive) {
+                OvernightKeepAliveService.stop(app)
             }
             _uiState.update { state ->
-                val defaultSelected = if (state.selectedTaskIds.isEmpty()) {
+                val validIds = updated.map { it.taskId }.toSet()
+                val prunedSelected = state.selectedTaskIds.intersect(validIds)
+                val nextSelected = if (prunedSelected.isEmpty() && state.tasks.isEmpty()) {
                     updated.filter { it.pcRule.selectedForPc }.map { it.taskId }.toSet()
                 } else {
-                    state.selectedTaskIds
+                    prunedSelected
                 }
-                state.copy(tasks = updated, selectedTaskIds = defaultSelected)
+                state.copy(tasks = updated, selectedTaskIds = nextSelected)
             }
         },
         onArchiveGroupReadyForPc = { groupName, readyParts ->
@@ -278,10 +285,55 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pauseOrResume(task: DownloadTask) {
-        if (task.status == com.tessura.mobile.engine.DownloadStatus.DOWNLOADING) {
+        if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.PROBING || task.status == DownloadStatus.QUEUED) {
             engine.pause(task.taskId)
         } else {
             engine.startOrResume(task.taskId)
+        }
+    }
+
+    fun stopTask(taskId: String) {
+        engine.stop(taskId)
+        _uiState.update { it.copy(statusBanner = "Stopped download.") }
+    }
+
+    fun stopAllDownloadsAndTransfers() {
+        engine.stopAll()
+        activePcTransferJob?.cancel()
+        activePcTransferJob = null
+        OvernightKeepAliveService.stop(getApplication())
+        _uiState.update { it.copy(pcTransferActive = false, statusBanner = "Stopped all active downloads & PC transfers.") }
+    }
+
+    /**
+     * Remove from list only (`deleteFile = false`) OR Delete from list + phone disk (`deleteFile = true`).
+     */
+    fun removeOrDeleteTask(taskId: String, deleteFile: Boolean) {
+        engine.removeOrDeleteTask(taskId, deleteLocalFile = deleteFile)
+        _uiState.update { st ->
+            st.copy(
+                selectedTaskIds = st.selectedTaskIds - taskId,
+                statusBanner = if (deleteFile) "Deleted task & local file from phone." else "Removed task from list."
+            )
+        }
+    }
+
+    fun removeOrDeleteSelected(deleteFiles: Boolean) {
+        val ids = _uiState.value.selectedTaskIds
+        if (ids.isEmpty()) {
+            _uiState.update { it.copy(statusBanner = "No items selected.") }
+            return
+        }
+        engine.removeOrDeleteTasks(ids, deleteLocalFile = deleteFiles)
+        _uiState.update { st ->
+            st.copy(
+                selectedTaskIds = emptySet(),
+                statusBanner = if (deleteFiles) {
+                    "Deleted ${ids.size} selected item(s) and their files from phone."
+                } else {
+                    "Removed ${ids.size} selected item(s) from list."
+                }
+            )
         }
     }
 
@@ -315,24 +367,39 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
         }
         val groupName = selected.first().partDescriptor?.groupName ?: selected.first().fileName.substringBeforeLast('.')
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(statusBanner = "Sending ${selected.size} selected part(s) of '$groupName' to PC…") }
-            pcClient.transferBatchToPc(
-                config = st.pcConfig,
-                groupName = groupName,
-                parts = selected.sortedBy { it.partDescriptor?.partNumber ?: 1 },
-                action = st.transferAction,
-                autoExtract = st.autoExtractOnPc,
-                archivePassword = st.archivePassword.ifBlank { null }
-            ).onSuccess { outcome ->
-                val banner = if (outcome.corruptParts.isNotEmpty()) {
-                    "Checksum error on PC in ${outcome.corruptParts.joinToString(", ")}. Tap 'Delete on PC & Resend Broken Part'."
-                } else {
-                    "PC Status: ${outcome.status}"
+        activePcTransferJob?.cancel()
+        activePcTransferJob = viewModelScope.launch {
+            OvernightKeepAliveService.start(getApplication(), "Sending '$groupName' to PC…")
+            _uiState.update {
+                it.copy(
+                    pcTransferActive = true,
+                    statusBanner = "Sending ${selected.size} selected part(s) of '$groupName' to PC…"
+                )
+            }
+            try {
+                pcClient.transferBatchToPc(
+                    config = st.pcConfig,
+                    groupName = groupName,
+                    parts = selected.sortedBy { it.partDescriptor?.partNumber ?: 1 },
+                    action = st.transferAction,
+                    autoExtract = st.autoExtractOnPc,
+                    archivePassword = st.archivePassword.ifBlank { null }
+                ).onSuccess { outcome ->
+                    val banner = if (outcome.corruptParts.isNotEmpty()) {
+                        "Checksum error on PC in ${outcome.corruptParts.joinToString(", ")}. Tap 'Delete on PC & Resend Broken Part'."
+                    } else {
+                        "PC Status: ${outcome.status}"
+                    }
+                    _uiState.update { it.copy(activeBatchOutcome = outcome, statusBanner = banner) }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = "Send error: ${err.message}") }
                 }
-                _uiState.update { it.copy(activeBatchOutcome = outcome, statusBanner = banner) }
-            }.onFailure { err ->
-                _uiState.update { it.copy(statusBanner = "Send error: ${err.message}") }
+            } finally {
+                _uiState.update { it.copy(pcTransferActive = false) }
+                val stillDownloading = engine.snapshotTasks().any { it.status == DownloadStatus.DOWNLOADING }
+                if (!stillDownloading) {
+                    OvernightKeepAliveService.stop(getApplication())
+                }
             }
         }
     }

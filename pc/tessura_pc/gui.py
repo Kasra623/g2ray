@@ -567,6 +567,66 @@ class TessuraPcApp:
             command=self._delete_corrupt_parts_and_request_resend,
         ).pack(side="right", padx=(12, 0))
 
+        # Action bar for Stop / Remove from List / Delete Staged File(s) on PC
+        actions_bar = tk.Frame(body, bg=BG_ROOT)
+        actions_bar.pack(fill="x", pady=(0, 8))
+
+        tk.Button(
+            actions_bar,
+            text="Stop",
+            font=FONT_BOLD,
+            bg="#23272E",
+            fg=TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=self._stop_selected_or_active,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            actions_bar,
+            text="Remove from List",
+            font=FONT_SANS,
+            bg="#23272E",
+            fg=TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=lambda: self._remove_or_delete_selected(delete_disk=False),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            actions_bar,
+            text="Delete File on PC",
+            font=FONT_BOLD,
+            bg=DANGER,
+            fg="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=lambda: self._remove_or_delete_selected(delete_disk=True),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            actions_bar,
+            text="Clear All",
+            font=FONT_SANS,
+            bg="#23272E",
+            fg=TEXT_MUTED,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=self._clear_all_prompt,
+        ).pack(side="right")
+
         # Received Multi-Part Volumes Table
         table_frame = tk.Frame(body, bg=BG_PANEL, highlightbackground=BORDER, highlightthickness=1)
         table_frame.pack(fill="both", expand=True, pady=(0, 10))
@@ -699,6 +759,47 @@ class TessuraPcApp:
         )
         self._refresh_table()
 
+    def _stop_selected_or_active(self) -> None:
+        self.state.stop_active_batch(self._selected_batch_id)
+        self.footer_var.set("Stopped active extraction / transfer on PC.")
+        self._refresh_table()
+
+    def _remove_or_delete_selected(self, delete_disk: bool) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            messagebox.showinfo("Tessura", "Select one or more rows in the table first.")
+            return
+        if delete_disk:
+            ok = messagebox.askyesno(
+                "Delete Staged File(s) on PC",
+                f"Delete {len(selection)} selected part file(s) from PC disk and remove from the list?",
+            )
+            if not ok:
+                return
+        for iid in selection:
+            if "::" in iid:
+                bid, pname = iid.split("::", 1)
+                self.state.remove_or_delete_part(bid, pname, delete_file_on_disk=delete_disk)
+        self._refresh_table()
+        self.footer_var.set(
+            "Deleted selected file(s) from PC disk." if delete_disk else "Removed selected row(s) from list."
+        )
+
+    def _clear_all_prompt(self) -> None:
+        answer = messagebox.askyesnocancel(
+            "Clear All Items",
+            "Delete all staged archive part files from PC disk as well?\n\n"
+            "Yes = Delete staged files & clear list\n"
+            "No = Remove from list only (keep files on disk)\n"
+            "Cancel = Do nothing",
+        )
+        if answer is None:
+            return
+        removed = self.state.clear_all_batches(delete_files_on_disk=bool(answer))
+        self.corrupt_banner.pack_forget()
+        self._refresh_table()
+        self.footer_var.set(f"Cleared {removed} item(s).")
+
     def _poll_events(self) -> None:
         updated = False
         while True:
@@ -750,9 +851,11 @@ class TessuraPcApp:
                 detail = p["error_detail"] or (
                     f"SHA-256: {p['actual_sha256'][:14]}…" if p["actual_sha256"] else "Waiting"
                 )
+                row_id = f"{snap['batch_id']}::{p['part_name']}"
                 self.tree.insert(
                     "",
                     "end",
+                    iid=row_id,
                     values=(
                         snap["group_name"],
                         p["part_name"],

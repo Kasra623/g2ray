@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,6 +191,22 @@ class ArchiveExtractor:
 
     def __init__(self, extra_tools_dir: Optional[Path] = None) -> None:
         self.extra_tools_dir = extra_tools_dir
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+        self._cancel_requested = False
+
+    def cancel_active_extraction(self) -> bool:
+        """Immediately terminate any active 7-Zip / UnRAR child process."""
+        self._cancel_requested = True
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            return True
+        return False
 
     def available_extractors(self) -> dict[str, str]:
         return discover_extractors(self.extra_tools_dir)
@@ -203,6 +220,7 @@ class ArchiveExtractor:
         on_log: Optional[Callable[[str], None]] = None,
     ) -> ExtractionOutcome:
         """Verify and extract a multi-part or single archive from `staging_dir` into `output_dir`."""
+        self._cancel_requested = False
         if not part_filenames:
             return ExtractionOutcome(
                 success=False,
@@ -617,8 +635,7 @@ class ArchiveExtractor:
             extracted_dir=output_dir,
         )
 
-    @staticmethod
-    def _exec_stream(cmd: List[str], on_log: Optional[Callable[[str], None]]) -> tuple[int, str]:
+    def _exec_stream(self, cmd: List[str], on_log: Optional[Callable[[str], None]]) -> tuple[int, str]:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             cmd,
@@ -630,13 +647,22 @@ class ArchiveExtractor:
             errors="replace",
             creationflags=creationflags,
         )
+        with self._proc_lock:
+            self._active_proc = proc
         lines: List[str] = []
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
-            if on_log:
-                on_log(line.rstrip("\r\n"))
-        code = proc.wait()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                if on_log:
+                    on_log(line.rstrip("\r\n"))
+            code = proc.wait()
+        finally:
+            with self._proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+        if self._cancel_requested:
+            return 255, "Extraction stopped by user."
         return code, "".join(lines)
 
     @staticmethod

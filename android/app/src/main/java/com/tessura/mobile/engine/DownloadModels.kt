@@ -7,6 +7,7 @@ enum class DownloadStatus {
     PROBING,
     DOWNLOADING,
     PAUSED,
+    STOPPED,
     LINK_EXPIRED,
     COMPLETED,
     FAILED
