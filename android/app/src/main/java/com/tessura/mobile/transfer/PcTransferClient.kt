@@ -5,6 +5,7 @@ import com.tessura.mobile.engine.SegmentedDownloadEngine
 import com.tessura.mobile.engine.TransferAction
 import com.tessura.mobile.engine.TransportMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -233,7 +234,7 @@ class PcTransferClient {
                 }
             }
 
-            val finalState = fetchBatchState(config, batchId)
+            val finalState = awaitBatchTerminalState(config, batchId)
             if (action == TransferAction.CUT_TO_PC && finalState.canDeleteMobileSource) {
                 for (task in parts) {
                     if (task.targetFile.exists()) {
@@ -243,6 +244,12 @@ class PcTransferClient {
                 }
             } else if (finalState.status == "EXTRACTED") {
                 parts.forEach { it.pcSyncStatus = "Copied & Extracted on PC" }
+            } else if (finalState.corruptParts.isNotEmpty()) {
+                for (task in parts) {
+                    if (finalState.corruptParts.any { it.equals(task.fileName, ignoreCase = true) }) {
+                        task.pcSyncStatus = "Corrupt - Resend Ready"
+                    }
+                }
             }
 
             finalState
@@ -291,9 +298,9 @@ class PcTransferClient {
                 )
             }
 
-            // 3. Re-trigger extraction if not already auto-extracted on final part arrival
-            val current = fetchBatchState(config, batchId)
-            val finalOutcome = if (current.status != "EXTRACTED") {
+            // 3. Await async extraction (or re-trigger if needed)
+            val current = awaitBatchTerminalState(config, batchId)
+            val finalOutcome = if (current.status != "EXTRACTED" && current.status != "CORRUPT_PARTS") {
                 val bodyJson = JSONObject().apply {
                     if (!passwordOverride.isNullOrEmpty()) put("password", passwordOverride)
                 }
@@ -302,9 +309,8 @@ class PcTransferClient {
                     .header("X-Tessura-Token", config.token)
                     .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                     .build()
-                http.newCall(extReq).execute().use { resp ->
-                    parseBatchOutcome(batchId, JSONObject(resp.body?.string() ?: "{}"))
-                }
+                http.newCall(extReq).execute().close()
+                awaitBatchTerminalState(config, batchId)
             } else {
                 current
             }
@@ -404,6 +410,20 @@ class PcTransferClient {
                 canDeleteMobileSource = json.optBoolean("can_delete_mobile_source", false),
                 errorDetail = extraction?.optString("error_detail", "") ?: ""
             )
+        }
+    }
+
+    /**
+     * Polls `GET /api/v1/batches/{batchId}` while PC is extracting a large (e.g. 90 GB+) archive,
+     * so socket read timeouts never interrupt overnight extractions!
+     */
+    private suspend fun awaitBatchTerminalState(config: PcPairingConfig, batchId: String): BatchSyncOutcome {
+        while (true) {
+            val state = fetchBatchState(config, batchId)
+            if (state.status !in listOf("RECEIVING", "READY_TO_EXTRACT", "EXTRACTING")) {
+                return state
+            }
+            delay(1500)
         }
     }
 

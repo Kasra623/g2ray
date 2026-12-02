@@ -7,11 +7,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tessura.mobile.engine.DownloadOptions
 import com.tessura.mobile.engine.DownloadStateStore
+import com.tessura.mobile.engine.DownloadStatus
 import com.tessura.mobile.engine.DownloadTask
 import com.tessura.mobile.engine.PcPostDownloadRule
 import com.tessura.mobile.engine.SegmentedDownloadEngine
 import com.tessura.mobile.engine.TransferAction
 import com.tessura.mobile.engine.TransportMode
+import com.tessura.mobile.service.OvernightKeepAliveService
 import com.tessura.mobile.transfer.BatchSyncOutcome
 import com.tessura.mobile.transfer.EstimatedSpeedMeasurement
 import com.tessura.mobile.transfer.PcPairingConfig
@@ -60,6 +62,12 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
         downloadDir = downloadDir,
         store = store,
         onTasksUpdated = { updated ->
+            val anyDownloading = updated.any {
+                it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.PROBING || it.status == DownloadStatus.QUEUED
+            }
+            if (anyDownloading) {
+                OvernightKeepAliveService.start(app, "Downloading archive in background…")
+            }
             _uiState.update { state ->
                 val defaultSelected = if (state.selectedTaskIds.isEmpty()) {
                     updated.filter { it.pcRule.selectedForPc }.map { it.taskId }.toSet()
@@ -76,6 +84,7 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
             val action = readyParts.firstOrNull()?.pcRule?.action ?: current.transferAction
             val autoExt = readyParts.firstOrNull()?.pcRule?.autoExtractOnPc ?: current.autoExtractOnPc
 
+            OvernightKeepAliveService.start(app, "Sending '$groupName' to PC & extracting…")
             _uiState.update { it.copy(statusBanner = "All selected parts of '$groupName' downloaded. Sending to PC…") }
             val res = pcClient.transferBatchToPc(
                 config = current.pcConfig,
@@ -95,6 +104,10 @@ class TessuraViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update { it.copy(activeBatchOutcome = outcome, statusBanner = msg, tasks = store.loadAllTasks()) }
             }.onFailure { err ->
                 _uiState.update { it.copy(statusBanner = "PC transfer waiting: ${err.message}") }
+            }
+            val stillBusy = engine.snapshotTasks().any { it.status == DownloadStatus.DOWNLOADING }
+            if (!stillBusy) {
+                OvernightKeepAliveService.stop(app)
             }
         }
     )

@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -132,6 +133,16 @@ class ReceiverEndToEndFlowTest(unittest.TestCase):
         except urllib.error.HTTPError as err:
             return err.code, dict(err.headers.items()), err.read()
 
+    def _await_batch(self, batch_id: str) -> dict:
+        for _ in range(50):
+            st, _, raw = self._req("GET", f"/api/v1/batches/{batch_id}")
+            self.assertEqual(st, 200)
+            data = json.loads(raw)
+            if data["status"] not in ("RECEIVING", "READY_TO_EXTRACT", "EXTRACTING"):
+                return data
+            time.sleep(0.05)
+        self.fail(f"Batch {batch_id} did not settle in time")
+
     def test_corrupt_part_delete_resend_and_reextract_workflow(self) -> None:
         part1 = _make_zip_bytes("part1.txt", b"Hello from Elden Ring Part 01! " * 200)
         part5_good = _make_zip_bytes("part5.txt", b"Clean data inside Elden Ring Part 05! " * 200)
@@ -194,19 +205,19 @@ class ReceiverEndToEndFlowTest(unittest.TestCase):
         self.assertEqual(st_chunk2, 200)
         self.assertTrue(json.loads(raw_p1)["verified"])
 
-        # Upload corrupt part 5 -> triggers auto-extraction -> catches CRC error in eldenringpart05.zip!
-        st_p5, _, raw_p5 = self._req(
+        # Upload corrupt part 5 -> triggers async auto-extraction -> catches CRC error in eldenringpart05.zip!
+        st_p5, _, _ = self._req(
             "PUT",
             "/api/v1/batches/elden-batch-1/parts/eldenringpart05.zip",
             body=part5_corrupt_bytes,
             headers={"Content-Length": str(len(part5_corrupt_bytes)), "X-Offset": "0"},
         )
         self.assertEqual(st_p5, 200)
-        resp_p5 = json.loads(raw_p5)
-        self.assertEqual(resp_p5["batch_status"], "CORRUPT_PARTS")
-        self.assertEqual(resp_p5["extraction"]["corrupt_parts"], ["eldenringpart05.zip"])
+        settled_p5 = self._await_batch("elden-batch-1")
+        self.assertEqual(settled_p5["status"], "CORRUPT_PARTS")
+        self.assertEqual(settled_p5["corrupt_parts"], ["eldenringpart05.zip"])
         # CUT safety check: Mobile MUST NOT delete source while part 05 is corrupt!
-        self.assertFalse(resp_p5["can_delete_mobile_source"])
+        self.assertFalse(settled_p5["can_delete_mobile_source"])
 
         # Step 2: Delete broken eldenringpart05.zip on PC
         st_del, _, _ = self._req("DELETE", "/api/v1/batches/elden-batch-1/parts/eldenringpart05.zip")
@@ -214,7 +225,7 @@ class ReceiverEndToEndFlowTest(unittest.TestCase):
         self.assertFalse((self.staging / "eldenring" / "eldenringpart05.zip").exists())
 
         # Step 3: Resend clean eldenringpart05.zip from Mobile -> auto re-extracts -> succeeds!
-        st_resend, _, raw_resend = self._req(
+        st_resend, _, _ = self._req(
             "PUT",
             "/api/v1/batches/elden-batch-1/parts/eldenringpart05.zip",
             body=part5_good,
@@ -226,9 +237,9 @@ class ReceiverEndToEndFlowTest(unittest.TestCase):
             },
         )
         self.assertEqual(st_resend, 200)
-        resp_ok = json.loads(raw_resend)
-        self.assertEqual(resp_ok["batch_status"], "EXTRACTED")
-        self.assertTrue(resp_ok["can_delete_mobile_source"])
+        settled_ok = self._await_batch("elden-batch-1")
+        self.assertEqual(settled_ok["status"], "EXTRACTED")
+        self.assertTrue(settled_ok["can_delete_mobile_source"])
         self.assertTrue((self.extracted / "eldenring" / "part1.txt").is_file())
         self.assertTrue((self.extracted / "eldenring" / "part5.txt").is_file())
 

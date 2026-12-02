@@ -508,15 +508,20 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
             batch_id = segs[3]
             body = self._read_json_body()
             pw = body.get("password")
-            outcome = self.state.run_extraction(batch_id, password_override=pw)
             with self.state.lock:
                 batch = self.state.batches.get(batch_id)
             if not batch:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "batch_not_found"})
                 return
-            resp = batch.to_dict()
-            resp["extraction_status"] = outcome.status
-            self._send_json(HTTPStatus.OK, resp)
+            with batch.lock:
+                batch.status = "EXTRACTING"
+            threading.Thread(
+                target=self.state.run_extraction,
+                args=(batch_id, pw),
+                name=f"extract-manual-{batch_id}",
+                daemon=True,
+            ).start()
+            self._send_json(HTTPStatus.ACCEPTED, batch.to_dict())
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -562,6 +567,7 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
                 rec.error_detail = ""
 
             mode = "r+b" if (offset > 0 and target.exists()) else "wb"
+            incremental_hash = hashlib.sha256() if offset == 0 else None
             with open(target, mode) as fh:
                 if offset > 0:
                     fh.seek(offset)
@@ -571,12 +577,18 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     fh.write(chunk)
+                    if incremental_hash is not None:
+                        incremental_hash.update(chunk)
                     remaining -= len(chunk)
                     with batch.lock:
                         rec.received_bytes = fh.tell()
 
             final_size = target.stat().st_size
-            digest = compute_file_sha256(target)
+            digest = (
+                incremental_hash.hexdigest()
+                if incremental_hash is not None
+                else compute_file_sha256(target)
+            )
 
             auto_trigger_extract = False
             with batch.lock:
@@ -616,14 +628,16 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
 
             self.state.emit("part_verified", {"batch_id": batch_id, "part_name": part_name, "sha256": digest})
 
-            extraction_summary: Optional[Dict[str, Any]] = None
+            # Run extraction asynchronously on a background thread so multi-hour 90 GB+ extractions
+            # never block or time out the mobile HTTP upload socket! Mobile polls `GET /api/v1/batches/{id}`
+            # until extraction completes.
             if auto_trigger_extract:
-                outcome = self.state.run_extraction(batch_id)
-                extraction_summary = {
-                    "status": outcome.status,
-                    "corrupt_parts": outcome.corrupt_parts,
-                    "error_detail": outcome.error_detail,
-                }
+                threading.Thread(
+                    target=self.state.run_extraction,
+                    args=(batch_id,),
+                    name=f"extract-{batch_id}",
+                    daemon=True,
+                ).start()
 
             self._send_json(
                 HTTPStatus.OK,
@@ -634,7 +648,7 @@ class _TessuraRequestHandler(BaseHTTPRequestHandler):
                     "verified": True,
                     "batch_status": batch.status,
                     "can_delete_mobile_source": batch.can_delete_mobile_source,
-                    "extraction": extraction_summary,
+                    "extraction": None,
                 },
             )
             return
